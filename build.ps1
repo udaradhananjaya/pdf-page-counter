@@ -13,5 +13,5 @@ $compilerArgs = $references | ForEach-Object { "/reference:$_" }
 $icon = Join-Path $PSScriptRoot 'Res\pdf-cal.ico'
 & (Join-Path $framework 'csc.exe') /nologo /target:winexe /optimize+ /codepage:65001 `
     "/out:$PSScriptRoot\PDF Page Counter.exe" "/win32icon:$icon" "/resource:$icon,AppIcon.ico" `
-    @compilerArgs "$PSScriptRoot\Program.cs" "$PSScriptRoot\AppAppearance.cs"
+    @compilerArgs "$PSScriptRoot\Program.cs" "$PSScriptRoot\AppAppearance.cs" "$PSScriptRoot\PrintQueueCleanup.cs"
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }

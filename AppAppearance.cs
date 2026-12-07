@@ -4,11 +4,12 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PDF Page Counter")]
 [assembly: AssemblyProduct("PDF Page Counter")]
 [assembly: AssemblyCompany("UD")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 internal static class AppTheme
 {
@@ -27,7 +28,7 @@ internal static class AppTheme
     private static Icon LoadIcon()
     {
         using (Stream stream = typeof(AppTheme).Assembly.GetManifestResourceStream("AppIcon.ico"))
-            return new Icon(stream);
+            return new Icon(stream, 128, 128);
     }
 
     private static Bitmap LoadIconImage()
@@ -218,5 +219,51 @@ internal sealed class AppDialog : AppWindow
         };
         using (var dialog = new AppDialog(owner.Text, heading, details))
             dialog.ShowDialog(owner);
+    }
+
+    internal static bool ShowOptions(Form owner, bool showPrintForSoft)
+    {
+        var option = AppTheme.CopyOption("Show Print All when only Soft copies are selected", showPrintForSoft);
+        using (var dialog = new AppDialog("PDF Page Counter Options", "Options", option))
+        {
+            dialog.ShowDialog(owner);
+            return option.Checked;
+        }
+    }
+}
+
+internal static class AppOptions
+{
+    private const string KeyPath = @"Software\UD\PDF Page Counter";
+    private const string ValueName = "ShowPrintForSoftCopies";
+
+    internal static bool ShowPrintForSoft
+    {
+        get
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(KeyPath))
+                    return key != null && Equals(key.GetValue(ValueName), 1);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+    }
+
+    internal static bool Save(bool showPrintForSoft)
+    {
+        try
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(KeyPath))
+                key.SetValue(ValueName, showPrintForSoft ? 1 : 0, RegistryValueKind.DWord);
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 }

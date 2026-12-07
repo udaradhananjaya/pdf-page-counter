@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Printing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Windows.Data.Pdf;
@@ -37,6 +38,12 @@ internal sealed class CounterForm : AppWindow
     private readonly HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private Button count;
     private Button print;
+    private Button forceStop;
+    private bool showPrintForSoft = AppOptions.ShowPrintForSoft;
+    private CancellationTokenSource printCancellation;
+    private Task<bool> earlyQueueCleanup;
+    private string printBatch;
+    private string printerName;
     private bool busy;
 
     internal CounterForm()
@@ -65,7 +72,9 @@ internal sealed class CounterForm : AppWindow
         var about = ButtonFor("About", (sender, args) => AppDialog.ShowAbout(this));
         about.Margin = new Padding(0);
         about.Anchor = AnchorStyles.Right;
-        header.Controls.Add(about, 1, 0);
+        var headerActions = Bar(ButtonFor("Options", ShowOptions), about);
+        headerActions.Anchor = AnchorStyles.Right;
+        header.Controls.Add(headerActions, 1, 0);
         layout.Controls.Add(header, 0, 0);
         layout.Controls.Add(Bar(ButtonFor("Add PDFs…", SelectFiles), ButtonFor("Add Folder…", SelectFolder),
             ButtonFor("Remove Selected", RemoveSelected)), 0, 1);
@@ -137,7 +146,17 @@ internal sealed class CounterForm : AppWindow
 
         count = ButtonFor("Count", CountFiles, true);
         print = ButtonFor("Print All", PrintFiles);
-        layout.Controls.Add(Bar(count, ButtonFor("Reset", Reset), print), 0, 5);
+        forceStop = ButtonFor("Force Stop", StopPrinting, true);
+        forceStop.Visible = false;
+        var actions = Bar(count, ButtonFor("Reset", Reset), print, forceStop);
+        layout.Controls.Add(actions, 0, 5);
+        foreach (Control control in new Control[] { this, layout, files })
+        {
+            control.AllowDrop = true;
+            control.DragEnter += PdfDragOver;
+            control.DragOver += PdfDragOver;
+            control.DragDrop += PdfDropped;
+        }
         AcceptButton = count;
         hard.CheckedChanged += PricingChanged;
         soft.CheckedChanged += PricingChanged;
@@ -179,20 +198,65 @@ internal sealed class CounterForm : AppWindow
         {
             if (dialog.ShowDialog(this) != DialogResult.OK)
                 return;
+            AddLocations(new[] { dialog.SelectedPath });
+        }
+    }
+
+    private void PdfDragOver(object sender, DragEventArgs args)
+    {
+        args.Effect = !busy && args.Data.GetDataPresent(DataFormats.FileDrop) &&
+            (args.AllowedEffect & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    private void PdfDropped(object sender, DragEventArgs args)
+    {
+        var dropped = args.Data.GetData(DataFormats.FileDrop) as string[];
+        if (!busy && dropped != null)
+            AddLocations(dropped);
+    }
+
+    private void AddLocations(IEnumerable<string> locations)
+    {
+        var pdfs = new List<string>();
+        var errors = new List<string>();
+        foreach (string location in locations)
+        {
             try
             {
-                var pdfs = Directory.GetFiles(dialog.SelectedPath, "*")
-                    .Where(path => string.Equals(Path.GetExtension(path), ".pdf", StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(path => path, StringComparer.CurrentCultureIgnoreCase).ToArray();
-                if (pdfs.Length == 0)
-                    AppDialog.ShowNotice(this, "No PDFs found", "No PDF files were found in this folder.");
-                AddFiles(pdfs);
+                if (Directory.Exists(location))
+                    pdfs.AddRange(Directory.GetFiles(location).Where(IsPdf)
+                        .OrderBy(path => path, StringComparer.CurrentCultureIgnoreCase));
+                else if (IsPdf(location) && File.Exists(location))
+                    pdfs.Add(location);
             }
             catch (Exception error)
             {
-                AppDialog.ShowNotice(this, "Unable to open folder", error.Message);
+                errors.Add(location + ": " + error.Message);
             }
         }
+
+        if (pdfs.Count > 0)
+            AddFiles(pdfs);
+        if (errors.Count > 0)
+            AppDialog.ShowNotice(this, "Unable to read some locations", string.Join(Environment.NewLine, errors));
+        else if (pdfs.Count == 0)
+            status.Text = "No PDFs found in the selected files or folders.";
+    }
+
+    private static bool IsPdf(string path)
+    {
+        return string.Equals(Path.GetExtension(path), ".pdf", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void ShowOptions(object sender, EventArgs args)
+    {
+        bool newValue = AppDialog.ShowOptions(this, showPrintForSoft);
+        if (newValue == showPrintForSoft)
+            return;
+        showPrintForSoft = newValue;
+        UpdatePrintButton();
+        if (!AppOptions.Save(newValue))
+            AppDialog.ShowNotice(this, "Option not saved", "The option applies until you close the app, but could not be saved for next time.");
     }
 
     private void AddFiles(IEnumerable<string> selected)
@@ -248,16 +312,29 @@ internal sealed class CounterForm : AppWindow
             row.Cells[2].Value = NotCounted;
         }
         total.Text = NotCounted;
-        status.Text = paths.Count == 0 ? "Add PDFs to get started." : string.Format("{0:N0} PDF(s) selected", paths.Count);
+        status.Text = paths.Count == 0 ? "Add or drop PDFs and folders here." : string.Format("{0:N0} PDF(s) selected", paths.Count);
         count.Enabled = paths.Count > 0 && (hard.Checked || soft.Checked);
-        print.Enabled = paths.Count > 0;
+        UpdatePrintButton();
+    }
+
+    private void UpdatePrintButton()
+    {
+        print.Visible = printCancellation == null && (hard.Checked || (soft.Checked && showPrintForSoft));
+        print.Enabled = !busy && paths.Count > 0;
     }
 
     private void SetBusy(bool value)
     {
         busy = value;
-        layout.Enabled = !value;
-        UseWaitCursor = value;
+        foreach (Control control in layout.Controls)
+            if (control != forceStop.Parent)
+                control.Enabled = !value;
+        foreach (Control control in forceStop.Parent.Controls)
+            control.Enabled = !value;
+        count.Enabled = !value && paths.Count > 0 && (hard.Checked || soft.Checked);
+        UpdatePrintButton();
+        forceStop.Visible = printCancellation != null;
+        forceStop.Enabled = printCancellation != null && !printCancellation.IsCancellationRequested;
     }
 
     private async void CountFiles(object sender, EventArgs args)
@@ -315,41 +392,80 @@ internal sealed class CounterForm : AppWindow
         string defaultPrinter = settings.PrinterName;
         settings.PrinterName = defaultPrinter;
         settings.Copies = 1;
+        await PrintBatchAsync(settings);
+    }
+
+    private async Task PrintBatchAsync(PrinterSettings settings)
+    {
+        printerName = settings.PrinterName;
         var selected = files.Rows.Cast<DataGridViewRow>().Select(row => (string)row.Tag).ToArray();
         var failures = new List<string>();
+        printCancellation = new CancellationTokenSource();
+        CancellationToken token = printCancellation.Token;
+        printBatch = "PDF Page Counter " + Guid.NewGuid().ToString("N") + " ";
         SetBusy(true);
+        forceStop.Focus();
         try
         {
-            foreach (string path in selected)
+            for (int index = 0; index < selected.Length; index++)
             {
-                status.Text = "Printing " + Path.GetFileName(path) + "…";
+                if (token.IsCancellationRequested)
+                    break;
+                string path = selected[index];
+                status.Text = string.Format("Printing {0:N0} of {1:N0}: {2}", index + 1, selected.Length, Path.GetFileName(path));
                 try
                 {
-                    await Task.Run(() => PdfWork.Print(path, settings));
+                    await Task.Run(() => PdfWork.Print(path, settings, printBatch + Path.GetFileName(path), token), token);
                 }
                 catch (Exception error)
                 {
-                    failures.Add(Path.GetFileName(path) + ": " + error.Message);
+                    if (!token.IsCancellationRequested)
+                        failures.Add(Path.GetFileName(path) + ": " + error.Message);
                 }
             }
-            status.Text = string.Format("{0:N0} of {1:N0} PDF(s) submitted to the printer.", selected.Length - failures.Count, selected.Length);
+
+            if (token.IsCancellationRequested)
+            {
+                await earlyQueueCleanup;
+                // Check again after the print worker exits in case a job entered the queue during cancellation.
+                bool cleared = await Task.Run(() => PrintQueueCleanup.CancelBatch(printerName, printBatch));
+                status.Text = cleared ? "Stopped. Pages already sent may still print."
+                    : "Stopped. Check the Windows print queue.";
+            }
+            else
+                status.Text = string.Format("{0:N0} of {1:N0} PDF(s) submitted to the printer.", selected.Length - failures.Count, selected.Length);
         }
         finally
         {
+            printCancellation.Dispose();
+            printCancellation = null;
+            earlyQueueCleanup = null;
             SetBusy(false);
         }
-        if (failures.Count != 0)
+        if (!token.IsCancellationRequested && failures.Count != 0)
             AppDialog.ShowNotice(this, "Printing errors", string.Join(Environment.NewLine, failures.Take(8)) +
                 (failures.Count > 8 ? Environment.NewLine + "… and " + (failures.Count - 8) + " more." : ""));
+    }
+
+    private void StopPrinting(object sender, EventArgs args)
+    {
+        if (printCancellation == null || printCancellation.IsCancellationRequested)
+            return;
+
+        forceStop.Enabled = false;
+        status.Text = "Stopping printing…";
+        earlyQueueCleanup = Task.Run(() => PrintQueueCleanup.CancelBatch(printerName, printBatch));
+        printCancellation.Cancel();
     }
 }
 
 internal static class PdfWork
 {
-    internal static async Task<PdfDocument> OpenAsync(string path)
+    internal static async Task<PdfDocument> OpenAsync(string path, CancellationToken token = default(CancellationToken))
     {
-        var file = await StorageFile.GetFileFromPathAsync(path).AsTask().ConfigureAwait(false);
-        return await PdfDocument.LoadFromFileAsync(file).AsTask().ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        var file = await StorageFile.GetFileFromPathAsync(path).AsTask(token).ConfigureAwait(false);
+        return await PdfDocument.LoadFromFileAsync(file).AsTask(token).ConfigureAwait(false);
     }
 
     internal static decimal Charge(uint pages, decimal first, decimal extra)
@@ -357,47 +473,64 @@ internal static class PdfWork
         return pages == 0 ? 0 : first + (pages - 1) * extra;
     }
 
-    internal static void Print(string path, PrinterSettings settings)
+    internal static void Print(string path, PrinterSettings settings, string jobName, CancellationToken token)
     {
-        PdfDocument pdf = OpenAsync(path).GetAwaiter().GetResult();
+        PdfDocument pdf = OpenAsync(path, token).GetAwaiter().GetResult();
         if (pdf.PageCount == 0)
             throw new InvalidDataException("The PDF has no pages.");
 
         using (var job = new PrintDocument())
         {
             job.PrinterSettings = settings;
-            job.DocumentName = Path.GetFileName(path);
+            job.DocumentName = jobName;
             job.PrintController = new StandardPrintController();
             uint index = 0;
+            job.BeginPrint += (sender, args) => args.Cancel = token.IsCancellationRequested;
             job.QueryPageSettings += (sender, args) =>
             {
+                if (token.IsCancellationRequested)
+                {
+                    args.Cancel = true;
+                    return;
+                }
                 using (var page = pdf.GetPage(index))
                     args.PageSettings.Landscape = page.Size.Width > page.Size.Height;
             };
             job.PrintPage += (sender, args) =>
             {
-                using (var page = pdf.GetPage(index))
+                try
                 {
-                    RectangleF area = args.PageSettings.PrintableArea;
-                    float scale = Math.Min(area.Width / (float)page.Size.Width, area.Height / (float)page.Size.Height);
-                    float width = (float)page.Size.Width * scale;
-                    float height = (float)page.Size.Height * scale;
-                    var bounds = new RectangleF((area.Width - width) / 2, (area.Height - height) / 2, width, height);
-                    Render(page, args.Graphics, bounds);
+                    token.ThrowIfCancellationRequested();
+                    using (var page = pdf.GetPage(index))
+                    {
+                        RectangleF area = args.PageSettings.PrintableArea;
+                        float scale = Math.Min(area.Width / (float)page.Size.Width, area.Height / (float)page.Size.Height);
+                        float width = (float)page.Size.Width * scale;
+                        float height = (float)page.Size.Height * scale;
+                        var bounds = new RectangleF((area.Width - width) / 2, (area.Height - height) / 2, width, height);
+                        Render(page, args.Graphics, bounds, token);
+                    }
+                    args.HasMorePages = ++index < pdf.PageCount;
                 }
-                args.HasMorePages = ++index < pdf.PageCount;
+                catch (OperationCanceledException)
+                {
+                    if (!token.IsCancellationRequested)
+                        throw;
+                    args.Cancel = true;
+                }
+                args.Cancel |= token.IsCancellationRequested;
             };
             job.Print();
         }
     }
 
-    internal static void Render(PdfPage page, Graphics graphics, RectangleF bounds)
+    internal static void Render(PdfPage page, Graphics graphics, RectangleF bounds, CancellationToken token)
     {
         using (var stream = new InMemoryRandomAccessStream())
         {
             // The print surface uses hundredths of an inch. Render at 300 DPI.
             var options = new PdfPageRenderOptions { DestinationWidth = (uint)Math.Max(1, Math.Round(bounds.Width * 3)) };
-            page.RenderToStreamAsync(stream, options).AsTask().GetAwaiter().GetResult();
+            page.RenderToStreamAsync(stream, options).AsTask(token).GetAwaiter().GetResult();
             using (var input = stream.GetInputStreamAt(0).AsStreamForRead())
             using (var image = Image.FromStream(input))
                 graphics.DrawImage(image, bounds);

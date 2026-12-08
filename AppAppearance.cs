@@ -1,6 +1,9 @@
 using System;
 using System.Drawing;
+using System.Drawing.Printing;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -9,7 +12,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("PDF Page Counter")]
 [assembly: AssemblyProduct("PDF Page Counter")]
 [assembly: AssemblyCompany("UD")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 internal static class AppTheme
 {
@@ -71,18 +74,76 @@ internal static class AppTheme
 
     internal static CheckBox CopyOption(string label, bool isChecked)
     {
-        var option = new CheckBox {
-            Text = label, Checked = isChecked, AutoSize = true, FlatStyle = FlatStyle.Flat, ForeColor = Text
+        return new AppCheckBox {
+            Text = label, Checked = isChecked, AutoSize = true, FlatStyle = FlatStyle.Flat
         };
-        option.FlatAppearance.BorderColor = Muted;
-        option.FlatAppearance.CheckedBackColor = Primary;
-        return option;
     }
+
+    private sealed class AppCheckBox : CheckBox
+    {
+        private int GlyphSize { get { return Math.Max(16, Font.Height); } }
+        private const int LabelGap = 8;
+
+        internal AppCheckBox()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            Size text = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.SingleLine);
+            return new Size(GlyphSize + LabelGap + text.Width, Math.Max(GlyphSize, text.Height) + 4);
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            // Paint the whole control so the previous label cannot show through on a state change.
+            using (var background = new SolidBrush(BackColor))
+                args.Graphics.FillRectangle(background, ClientRectangle);
+
+            int size = GlyphSize;
+            var box = new Rectangle(0, (Height - size) / 2, size - 1, size - 1);
+            Color border = Checked && Enabled ? Accent : Muted;
+            using (var fill = new SolidBrush(Checked ? (Enabled ? Primary : Selection) : Background))
+            using (var outline = new Pen(border))
+            {
+                args.Graphics.FillRectangle(fill, box);
+                args.Graphics.DrawRectangle(outline, box);
+            }
+
+            if (Checked)
+            {
+                using (var tick = new Pen(Enabled ? Color.White : Muted, 2))
+                    args.Graphics.DrawLines(tick, new[] {
+                        new Point(box.X + size / 4, box.Y + size / 2),
+                        new Point(box.X + size * 7 / 16, box.Y + size * 11 / 16),
+                        new Point(box.X + size * 3 / 4, box.Y + size * 5 / 16)
+                    });
+            }
+
+            int left = size + LabelGap;
+            var label = new Rectangle(left, 0, Width - left, Height);
+            TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+                (ShowKeyboardCues ? TextFormatFlags.Default : TextFormatFlags.HidePrefix);
+            TextRenderer.DrawText(args.Graphics, Text, Font, label, Enabled ? (Checked ? Accent : AppTheme.Text) : Muted, flags);
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(args.Graphics, label, AppTheme.Text, BackColor);
+        }
+
+        protected override void OnCheckedChanged(EventArgs args)
+        {
+            base.OnCheckedChanged(args);
+            Invalidate();
+        }
+    }
+
+    internal const decimal MaximumRate = 1000000000;
 
     internal static NumericUpDown Rate(decimal value)
     {
         var rate = new NumericUpDown {
-            DecimalPlaces = 2, ThousandsSeparator = true, Maximum = 1000000000,
+            DecimalPlaces = 2, ThousandsSeparator = true, Maximum = MaximumRate,
             Value = value, Width = 145, TextAlign = HorizontalAlignment.Right, Increment = 1,
             BackColor = Background, ForeColor = Text, BorderStyle = BorderStyle.FixedSingle
         };
@@ -221,13 +282,41 @@ internal sealed class AppDialog : AppWindow
             dialog.ShowDialog(owner);
     }
 
-    internal static bool ShowOptions(Form owner, bool showPrintForSoft)
+    internal static bool ShowOptions(Form owner, bool showPrintForSoft, ref string preferredPrinter)
     {
-        var option = AppTheme.CopyOption("Show Print All when only Soft copies are selected", showPrintForSoft);
-        using (var dialog = new AppDialog("PDF Page Counter Options", "Options", option))
+        var softOption = AppTheme.CopyOption("Show Print All when only Soft copies are selected", showPrintForSoft);
+        var printers = new ComboBox {
+            DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+            BackColor = AppTheme.Raised, ForeColor = AppTheme.Text, Width = 380,
+            AccessibleName = "Default printer", Margin = new Padding(3, 0, 3, 12)
+        };
+        var installed = PrinterSettings.InstalledPrinters.Cast<string>()
+            .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        printers.Items.Add("Use the Windows default printer");
+        printers.Items.AddRange(installed);
+        string currentPrinter = preferredPrinter;
+        int selection = Array.FindIndex(installed, name => string.Equals(name, currentPrinter, StringComparison.OrdinalIgnoreCase));
+        if (selection < 0 && !string.IsNullOrEmpty(preferredPrinter))
+        {
+            printers.Items.Add(preferredPrinter);
+            printers.SelectedIndex = printers.Items.Count - 1;
+        }
+        else
+            printers.SelectedIndex = selection + 1;
+
+        var options = new FlowLayoutPanel {
+            FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0)
+        };
+        options.Controls.Add(new Label {
+            Text = "Default printer", AutoSize = true, ForeColor = AppTheme.Muted, Margin = new Padding(3, 0, 3, 5)
+        });
+        options.Controls.Add(printers);
+        options.Controls.Add(softOption);
+        using (var dialog = new AppDialog("PDF Page Counter Options", "Options", options))
         {
             dialog.ShowDialog(owner);
-            return option.Checked;
+            preferredPrinter = printers.SelectedIndex > 0 ? (string)printers.SelectedItem : null;
+            return softOption.Checked;
         }
     }
 }
@@ -236,29 +325,70 @@ internal static class AppOptions
 {
     private const string KeyPath = @"Software\UD\PDF Page Counter";
     private const string ValueName = "ShowPrintForSoftCopies";
+    internal const string HardFirstRate = "HardFirstRate";
+    internal const string HardExtraRate = "HardExtraRate";
+    internal const string SoftFirstRate = "SoftFirstRate";
+    internal const string SoftExtraRate = "SoftExtraRate";
 
     internal static bool ShowPrintForSoft
     {
-        get
+        get { return Equals(Read(ValueName), 1); }
+    }
+
+    internal static string PreferredPrinter
+    {
+        get { return Read("PreferredPrinter") as string; }
+    }
+
+    private static object Read(string name)
+    {
+        try
         {
-            try
-            {
-                using (var key = Registry.CurrentUser.OpenSubKey(KeyPath))
-                    return key != null && Equals(key.GetValue(ValueName), 1);
-            }
-            catch (Exception)
-            {
-                return false;
-            }
+            using (var key = Registry.CurrentUser.OpenSubKey(KeyPath))
+                return key == null ? null : key.GetValue(name);
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 
-    internal static bool Save(bool showPrintForSoft)
+    internal static decimal ReadRate(string name, decimal fallback)
+    {
+        decimal value;
+        return decimal.TryParse(Read(name) as string, NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out value) && value >= 0 && value <= AppTheme.MaximumRate
+            ? decimal.Round(value, 2) : fallback;
+    }
+
+    internal static bool SaveRates(decimal hardFirst, decimal hardExtra, decimal softFirst, decimal softExtra)
     {
         try
         {
             using (var key = Registry.CurrentUser.CreateSubKey(KeyPath))
+            {
+                key.SetValue(HardFirstRate, hardFirst.ToString(CultureInfo.InvariantCulture));
+                key.SetValue(HardExtraRate, hardExtra.ToString(CultureInfo.InvariantCulture));
+                key.SetValue(SoftFirstRate, softFirst.ToString(CultureInfo.InvariantCulture));
+                key.SetValue(SoftExtraRate, softExtra.ToString(CultureInfo.InvariantCulture));
+            }
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    internal static bool Save(bool showPrintForSoft, string preferredPrinter)
+    {
+        try
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(KeyPath))
+            {
                 key.SetValue(ValueName, showPrintForSoft ? 1 : 0, RegistryValueKind.DWord);
+                key.SetValue("PreferredPrinter", preferredPrinter ?? "", RegistryValueKind.String);
+            }
             return true;
         }
         catch (Exception)

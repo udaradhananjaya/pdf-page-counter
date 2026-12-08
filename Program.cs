@@ -28,10 +28,14 @@ internal sealed class CounterForm : AppWindow
     private readonly DataGridView files = new DataGridView();
     private readonly CheckBox hard = AppTheme.CopyOption("Hard copies", true);
     private readonly CheckBox soft = AppTheme.CopyOption("Soft copies", false);
-    private readonly NumericUpDown hardFirst = AppTheme.Rate(500);
-    private readonly NumericUpDown hardExtra = AppTheme.Rate(200);
-    private readonly NumericUpDown softFirst = AppTheme.Rate(300);
-    private readonly NumericUpDown softExtra = AppTheme.Rate(100);
+    private const decimal DefaultHardFirst = 500;
+    private const decimal DefaultHardExtra = 200;
+    private const decimal DefaultSoftFirst = 300;
+    private const decimal DefaultSoftExtra = 100;
+    private readonly NumericUpDown hardFirst = AppTheme.Rate(AppOptions.ReadRate(AppOptions.HardFirstRate, DefaultHardFirst));
+    private readonly NumericUpDown hardExtra = AppTheme.Rate(AppOptions.ReadRate(AppOptions.HardExtraRate, DefaultHardExtra));
+    private readonly NumericUpDown softFirst = AppTheme.Rate(AppOptions.ReadRate(AppOptions.SoftFirstRate, DefaultSoftFirst));
+    private readonly NumericUpDown softExtra = AppTheme.Rate(AppOptions.ReadRate(AppOptions.SoftExtraRate, DefaultSoftExtra));
     private readonly Label status = new Label { AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label total = new Label { AutoSize = true, Text = NotCounted, ForeColor = AppTheme.Accent, Font = new Font("Segoe UI", 20, FontStyle.Bold) };
     private readonly TableLayoutPanel layout = new TableLayoutPanel();
@@ -40,11 +44,13 @@ internal sealed class CounterForm : AppWindow
     private Button print;
     private Button forceStop;
     private bool showPrintForSoft = AppOptions.ShowPrintForSoft;
+    private string preferredPrinter = AppOptions.PreferredPrinter;
     private CancellationTokenSource printCancellation;
     private Task<bool> earlyQueueCleanup;
     private string printBatch;
     private string printerName;
     private bool busy;
+    private bool ratesChanged;
 
     internal CounterForm()
     {
@@ -161,8 +167,12 @@ internal sealed class CounterForm : AppWindow
         hard.CheckedChanged += PricingChanged;
         soft.CheckedChanged += PricingChanged;
         foreach (var rate in new[] { hardFirst, hardExtra, softFirst, softExtra })
-            rate.ValueChanged += PricingChanged;
-        FormClosing += (sender, args) => { if (busy) args.Cancel = true; };
+            rate.ValueChanged += (sender, args) =>
+            {
+                ratesChanged = true;
+                PricingChanged(sender, args);
+            };
+        FormClosing += SaveRatesOnClose;
         PricingChanged(this, EventArgs.Empty);
     }
 
@@ -250,13 +260,15 @@ internal sealed class CounterForm : AppWindow
 
     private void ShowOptions(object sender, EventArgs args)
     {
-        bool newValue = AppDialog.ShowOptions(this, showPrintForSoft);
-        if (newValue == showPrintForSoft)
+        string newPrinter = preferredPrinter;
+        bool newValue = AppDialog.ShowOptions(this, showPrintForSoft, ref newPrinter);
+        if (newValue == showPrintForSoft && string.Equals(newPrinter, preferredPrinter, StringComparison.OrdinalIgnoreCase))
             return;
         showPrintForSoft = newValue;
+        preferredPrinter = newPrinter;
         UpdatePrintButton();
-        if (!AppOptions.Save(newValue))
-            AppDialog.ShowNotice(this, "Option not saved", "The option applies until you close the app, but could not be saved for next time.");
+        if (!AppOptions.Save(newValue, newPrinter))
+            AppDialog.ShowNotice(this, "Options not saved", "The options apply until you close the app, but could not be saved for next time.");
     }
 
     private void AddFiles(IEnumerable<string> selected)
@@ -289,11 +301,29 @@ internal sealed class CounterForm : AppWindow
         paths.Clear();
         hard.Checked = true;
         soft.Checked = false;
-        hardFirst.Value = 500;
-        hardExtra.Value = 200;
-        softFirst.Value = 300;
-        softExtra.Value = 100;
+        hardFirst.Value = DefaultHardFirst;
+        hardExtra.Value = DefaultHardExtra;
+        softFirst.Value = DefaultSoftFirst;
+        softExtra.Value = DefaultSoftExtra;
         ClearResults();
+    }
+
+    private void SaveRatesOnClose(object sender, FormClosingEventArgs args)
+    {
+        if (busy)
+        {
+            args.Cancel = true;
+            return;
+        }
+
+        // Reading Value also commits an edit that is still in the rate field.
+        decimal hardFirstValue = hardFirst.Value;
+        decimal hardExtraValue = hardExtra.Value;
+        decimal softFirstValue = softFirst.Value;
+        decimal softExtraValue = softExtra.Value;
+        if (ratesChanged && !AppOptions.SaveRates(hardFirstValue, hardExtraValue, softFirstValue, softExtraValue)
+            && args.CloseReason == CloseReason.UserClosing)
+            AppDialog.ShowNotice(this, "Rates not saved", "The app couldn't save your rates for next time.");
     }
 
     private void PricingChanged(object sender, EventArgs args)
@@ -383,14 +413,18 @@ internal sealed class CounterForm : AppWindow
     private async void PrintFiles(object sender, EventArgs args)
     {
         var settings = new PrinterSettings();
-        if (!settings.IsValid || !settings.IsDefaultPrinter)
+        if (!string.IsNullOrEmpty(preferredPrinter))
+            settings.PrinterName = preferredPrinter;
+        if (!settings.IsValid)
         {
-            AppDialog.ShowNotice(this, "No default printer", "Windows does not have an available default printer.");
+            AppDialog.ShowNotice(this, "Printer unavailable", string.IsNullOrEmpty(preferredPrinter)
+                ? "Windows does not have an available default printer. Select a printer in Options."
+                : preferredPrinter + " is unavailable. Select another printer in Options.");
             return;
         }
 
-        string defaultPrinter = settings.PrinterName;
-        settings.PrinterName = defaultPrinter;
+        string selectedPrinter = settings.PrinterName;
+        settings.PrinterName = selectedPrinter;
         settings.Copies = 1;
         await PrintBatchAsync(settings);
     }

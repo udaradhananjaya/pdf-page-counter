@@ -51,8 +51,13 @@ internal sealed class CounterForm : AppWindow
     private string printerName;
     private bool busy;
     private bool ratesChanged;
+    private Task<Uri> availableUpdate = Task.FromResult<Uri>(null);
 
-    internal CounterForm()
+    internal CounterForm() : this(ReleaseUpdates.CheckAsync, ReleaseUpdates.OpenDownload)
+    {
+    }
+
+    internal CounterForm(Func<Version, Task<Uri>> checkForUpdate, Action<Uri> openDownload)
     {
         Text = "PDF Page Counter";
         StartPosition = FormStartPosition.CenterScreen;
@@ -72,10 +77,22 @@ internal sealed class CounterForm : AppWindow
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.Controls.Add(new Label {
-            Text = Text, AutoSize = true, Font = new Font("Segoe UI", 22, FontStyle.Bold),
+            Text = Text, AutoSize = true, Font = new Font("Segoe UI", 22, FontStyle.Bold), ForeColor = AppTheme.Accent,
             Margin = new Padding(0), Anchor = AnchorStyles.Left
         }, 0, 0);
-        var about = ButtonFor("About", (sender, args) => AppDialog.ShowAbout(this));
+        var about = AppTheme.Button("About");
+        about.Click += (sender, args) => AppDialog.ShowAbout(this, availableUpdate, openDownload);
+        Shown += async (sender, args) =>
+        {
+            availableUpdate = checkForUpdate(typeof(CounterForm).Assembly.GetName().Version);
+            Uri update = await availableUpdate;
+            if (update != null && !about.IsDisposed)
+            {
+                about.UpdateAvailable = true;
+                about.AccessibleDescription = "A new version is available";
+                about.Invalidate();
+            }
+        };
         about.Margin = new Padding(0);
         about.Anchor = AnchorStyles.Right;
         var headerActions = Bar(ButtonFor("Options", ShowOptions), about);

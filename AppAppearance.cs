@@ -6,13 +6,14 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PDF Page Counter")]
 [assembly: AssemblyProduct("PDF Page Counter")]
 [assembly: AssemblyCompany("UD")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
 
 internal static class AppTheme
 {
@@ -41,7 +42,7 @@ internal static class AppTheme
             return decoded.ToBitmap();
     }
 
-    internal static Button Button(string label, bool primary = false)
+    internal static AppButton Button(string label, bool primary = false)
     {
         var button = new AppButton {
             Text = label, AutoSize = true, MinimumSize = new Size(96, 36), Margin = new Padding(0, 0, 8, 0),
@@ -54,21 +55,31 @@ internal static class AppTheme
         return button;
     }
 
-    private sealed class AppButton : Button
+    internal sealed class AppButton : Button
     {
+        internal bool UpdateAvailable { get; set; }
+
         protected override void OnPaint(PaintEventArgs args)
         {
             if (Enabled)
             {
                 base.OnPaint(args);
-                return;
+            }
+            else
+            {
+                args.Graphics.Clear(Surface);
+                using (var border = new Pen(Border))
+                    args.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+                TextRenderer.DrawText(args.Graphics, Text, Font, ClientRectangle, Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
 
-            args.Graphics.Clear(Surface);
-            using (var border = new Pen(Border))
-                args.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
-            TextRenderer.DrawText(args.Graphics, Text, Font, ClientRectangle, Muted,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            if (UpdateAvailable)
+            {
+                int size = Math.Max(8, Font.Height / 2);
+                using (var dot = new SolidBrush(Accent))
+                    args.Graphics.FillEllipse(dot, Width - size - 10, (Height - size) / 2, size, size);
+            }
         }
     }
 
@@ -259,7 +270,7 @@ internal sealed class AppDialog : AppWindow
         AcceptButton = CancelButton = close;
     }
 
-    internal static void ShowAbout(Form owner)
+    internal static void ShowAbout(Form owner, Task<Uri> update, Action<Uri> openDownload)
     {
         string version = typeof(AppDialog).Assembly.GetName().Version.ToString(3);
         var details = new Label {
@@ -267,8 +278,41 @@ internal sealed class AppDialog : AppWindow
             AutoSize = true, MaximumSize = new Size(386, 0), Margin = new Padding(0),
             ForeColor = AppTheme.Muted
         };
-        using (var dialog = new AppDialog("About " + owner.Text, owner.Text, details))
+        var download = AppTheme.Button("Get New Version");
+        download.BackColor = Color.FromArgb(25, 100, 62);
+        download.FlatAppearance.BorderColor = Color.FromArgb(83, 194, 130);
+        download.FlatAppearance.MouseOverBackColor = Color.FromArgb(32, 118, 73);
+        download.FlatAppearance.MouseDownBackColor = Color.FromArgb(19, 78, 48);
+        download.Margin = new Padding(0, 14, 0, 0);
+        download.Visible = false;
+
+        var content = new FlowLayoutPanel {
+            AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0)
+        };
+        content.Controls.Add(details);
+        content.Controls.Add(download);
+        using (var dialog = new AppDialog("About " + owner.Text, owner.Text, content))
+        {
+            dialog.Shown += async (sender, args) =>
+            {
+                Uri asset = await update;
+                if (asset == null || dialog.IsDisposed)
+                    return;
+                download.Click += (button, click) =>
+                {
+                    try
+                    {
+                        openDownload(asset);
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                        ShowNotice(dialog, "Download could not open", "Windows couldn't open the GitHub download in your browser.");
+                    }
+                };
+                download.Visible = true;
+            };
             dialog.ShowDialog(owner);
+        }
     }
 
     internal static void ShowNotice(Form owner, string heading, string message)

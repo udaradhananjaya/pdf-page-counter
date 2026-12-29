@@ -13,7 +13,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("PDF Page Counter")]
 [assembly: AssemblyProduct("PDF Page Counter")]
 [assembly: AssemblyCompany("UD")]
-[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
 
 internal static class AppTheme
 {
@@ -53,6 +53,27 @@ internal static class AppTheme
         button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(193, 42, 61) : Selection;
         button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(149, 22, 39) : Primary;
         return button;
+    }
+
+    internal static ContextMenuStrip ChoiceMenu()
+    {
+        return new ContextMenuStrip {
+            BackColor = Raised, ForeColor = Text,
+            Renderer = new ToolStripProfessionalRenderer(new ChoiceMenuColors()) { RoundedEdges = false }
+        };
+    }
+
+    private sealed class ChoiceMenuColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return Raised; } }
+        public override Color MenuBorder { get { return Muted; } }
+        public override Color MenuItemBorder { get { return Accent; } }
+        public override Color MenuItemSelected { get { return Selection; } }
+        public override Color ImageMarginGradientBegin { get { return Surface; } }
+        public override Color ImageMarginGradientMiddle { get { return Surface; } }
+        public override Color ImageMarginGradientEnd { get { return Surface; } }
+        public override Color CheckBackground { get { return Primary; } }
+        public override Color CheckSelectedBackground { get { return Accent; } }
     }
 
     internal sealed class AppButton : Button
@@ -235,7 +256,7 @@ internal class AppWindow : Form
 
 internal sealed class AppDialog : AppWindow
 {
-    private AppDialog(string title, string heading, Control details)
+    private AppDialog(string title, string heading, Control details, string confirmText = null)
     {
         Text = title;
         StartPosition = FormStartPosition.CenterParent;
@@ -261,20 +282,37 @@ internal sealed class AppDialog : AppWindow
         });
         layout.Controls.Add(details);
 
-        var close = AppTheme.Button("Close", true);
-        close.Anchor = AnchorStyles.Right;
-        close.Margin = new Padding(0, 16, 0, 0);
-        close.DialogResult = DialogResult.OK;
-        layout.Controls.Add(close);
+        var close = AppTheme.Button(confirmText == null ? "Close" : "Stop batch", confirmText == null);
+        if (confirmText == null)
+        {
+            close.Anchor = AnchorStyles.Right;
+            close.Margin = new Padding(0, 16, 0, 0);
+            close.DialogResult = DialogResult.OK;
+            layout.Controls.Add(close);
+            AcceptButton = close;
+        }
+        else
+        {
+            var buttons = new FlowLayoutPanel {
+                AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right,
+                Margin = new Padding(0, 16, 0, 0)
+            };
+            var confirm = AppTheme.Button(confirmText, true);
+            confirm.DialogResult = DialogResult.OK;
+            close.DialogResult = DialogResult.Cancel;
+            buttons.Controls.Add(close);
+            buttons.Controls.Add(confirm);
+            layout.Controls.Add(buttons);
+        }
         Controls.Add(layout);
-        AcceptButton = CancelButton = close;
+        CancelButton = close;
     }
 
     internal static void ShowAbout(Form owner, Task<Uri> update, Action<Uri> openDownload)
     {
         string version = typeof(AppDialog).Assembly.GetName().Version.ToString(3);
         var details = new Label {
-            Text = "Version " + version + "\n\nCounts PDF pages, calculates hard- and soft-copy charges, and prints selected PDFs.\n\nDeveloper: UD\nContact: udaradhananjaya94@gmail.com",
+            Text = "Version " + version + "\n\nCounts PDF pages and images, calculates hard- and soft-copy charges, and prints selected files. Each image counts as one page.\n\nDeveloper: UD\nContact: udaradhananjaya94@gmail.com",
             AutoSize = true, MaximumSize = new Size(386, 0), Margin = new Padding(0),
             ForeColor = AppTheme.Muted
         };
@@ -317,18 +355,30 @@ internal sealed class AppDialog : AppWindow
 
     internal static void ShowNotice(Form owner, string heading, string message)
     {
-        var details = new RichTextBox {
+        using (var dialog = new AppDialog(owner.Text, heading, NoticeDetails(message)))
+            dialog.ShowDialog(owner);
+    }
+
+    internal static bool ConfirmPrintNext(Form owner, string currentGroup, string nextGroup)
+    {
+        string message = "Wait for the printer to finish, then collect the documents from:\n" + currentGroup +
+            "\n\nNext group:\n" + nextGroup;
+        using (var dialog = new AppDialog(owner.Text, "Collect printed documents", NoticeDetails(message), "Print Next"))
+            return dialog.ShowDialog(owner) == DialogResult.OK;
+    }
+
+    private static RichTextBox NoticeDetails(string message)
+    {
+        return new RichTextBox {
             Text = message, ReadOnly = true, DetectUrls = false, TabStop = false, BorderStyle = BorderStyle.None,
             BackColor = AppTheme.Background, ForeColor = AppTheme.Text, Margin = new Padding(0),
             Size = new Size(386, 105)
         };
-        using (var dialog = new AppDialog(owner.Text, heading, details))
-            dialog.ShowDialog(owner);
     }
 
     internal static bool ShowOptions(Form owner, bool showPrintForSoft, ref string preferredPrinter)
     {
-        var softOption = AppTheme.CopyOption("Show Print All when only Soft copies are selected", showPrintForSoft);
+        var softOption = AppTheme.CopyOption("Allow printing soft-only batches that use defaults", showPrintForSoft);
         var printers = new ComboBox {
             DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
             BackColor = AppTheme.Raised, ForeColor = AppTheme.Text, Width = 380,
